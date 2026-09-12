@@ -102,7 +102,15 @@ class GatewayTurnMixin:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
             model = runtime_model
 
-        cfg = getattr(self, "config", None)  # getattr: bare object.__new__ test runners
+        # channel_overrides must be read from FRESH config: self.config is a boot-time snapshot and a
+        # channel override added later (e.g. via `hermes config set` mid-session) would never apply
+        # until a gateway restart — the turn kept silently routing to the global default.
+        try:
+            from gateway.run import load_gateway_config_for_runner
+            cfg = load_gateway_config_for_runner()
+        except Exception:
+            cfg = getattr(self, "config", None)  # fail-open to the boot snapshot
+        cfg = cfg or getattr(self, "config", None)
         if cfg and source is not None:
             ch = _get_channel_override(
                 cfg, source.platform, str(source.chat_id) if source.chat_id else "",
@@ -617,12 +625,26 @@ class GatewayTurnMixin:
         _warn_token_threshold = int(_hyg_context_length * 0.95)
         _msg_count = len(history)
 
-        # Prefer the API-reported prompt tokens over the rough estimate (runs 30-50% high, which only
-        # fires hygiene early — safe). Do NOT compensate with a threshold multiplier.
-        if session_entry.last_prompt_tokens > 0:
-            _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
-        else:
-            _approx_tokens, _token_source = estimate_messages_tokens_rough(history), "estimated"
+        # Real usage decides: the API-reported prompt count, else the anchor persisted on the session
+        # row (real count + delta of what was appended since, survives gateway restarts), else the
+        # rough estimate (runs 30-50% high, which only fires hygiene early — safe). Do NOT compensate
+        # with a threshold multiplier.
+        from agent.image_token_cost import image_cost_context, learned_image_token_cost
+        _anchored = None
+        # Images in any local delta/estimate are priced at the cost learned from this model's usage.
+        with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
+            if session_entry.last_prompt_tokens <= 0:
+                from agent.usage_anchor import persisted_anchor_tokens
+                _session_db = getattr(self, "_session_db", None)
+                _anchored = persisted_anchor_tokens(
+                    getattr(_session_db, "_db", _session_db), session_entry.session_id, history,
+                )
+            if session_entry.last_prompt_tokens > 0:
+                _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
+            elif _anchored is not None:
+                _approx_tokens, _token_source = _anchored, "anchored"
+            else:
+                _approx_tokens, _token_source = estimate_messages_tokens_rough(history), "estimated"
 
         # Hard safety valve: force compression at an extreme message count regardless of tokens,
         # breaking the disconnect → no token data → no compression spiral. 5000 clears 1M+ sessions.
@@ -1461,12 +1483,72 @@ class GatewayTurnMixin:
         from gateway.run import _load_gateway_config, _platform_config_key, _terminal_scope_cwd
         try:
             from gateway.runtime_footer import build_footer_line as _bfl
+            # cwd: the SESSION's own working dir, not the global one. Channels are
+            # started with per-session working dirs (the owner keeps one repo per
+            # Discord channel); the global TERMINAL_CWD env is a boot-time snapshot
+            # shared by every session and is only the fallback. Ground truth is the
+            # terminal tool's per-session record (updated after every cd / override);
+            # fall back to the session row's recorded cwd, then the global env.
+            _footer_cwd = None
+            try:
+                from tools.terminal_tool import get_session_cwd
+                _footer_cwd = get_session_cwd(self._session_key_for_source(source))
+                if not _footer_cwd and self._session_db is not None:
+                    # Fresh session rows start cwd=NULL (registry resets on restart); the channel's
+                    # dir lives in session history — read the latest non-empty row for this channel.
+                    # Unwrap the AsyncSessionDB async door to the sync SessionDB (a bare _read_one
+                    # call on the door returns an un-awaited coroutine).
+                    _sync_db = getattr(self._session_db, "_db", self._session_db)
+                    _key = self._session_key_for_source(source)
+                    _chat = str(getattr(source, "chat_id", "") or "")
+                    for _param in (_key, _chat):
+                        if not _param:
+                            continue
+                        _row = _sync_db._read_one(
+                            "SELECT cwd FROM sessions "
+                            "WHERE (session_key = ? OR chat_id = ?) AND cwd IS NOT NULL AND cwd <> '' "
+                            "ORDER BY started_at DESC LIMIT 1", (_param, _param))
+                        if _row and _row[0]:
+                            _footer_cwd = str(_row[0])
+                            break
+            except Exception as _cwd_err:
+                logger.debug("footer session-cwd resolution failed: %s", _cwd_err)
+            if not _footer_cwd:
+                _footer_cwd = _terminal_scope_cwd("")
+            # Session-aware effort: /reasoning --session overrides live in gateway memory
+            # (not config.yaml), so the footer must resolve through the gateway's own resolver.
+            try:
+                _session_model = agent_result.get("model") or ""
+                _effort_cfg = self._resolve_session_reasoning_config(
+                    source=source, model=_session_model,
+                )
+                if _effort_cfg is None:
+                    _effort_override = None
+                elif _effort_cfg.get("enabled") is False:
+                    _effort_override = "none"
+                else:
+                    _effort_override = str(_effort_cfg.get("effort") or "medium")
+            except Exception as _eff_err:
+                logger.debug("footer effort resolution failed: %s", _eff_err)
+                _effort_override = None
+            # Ground truth: routed model captured from the live response at stamp time (file
+            # written by turn_usage). Survives agent re-creation; footer stays pure.
+            _routed = agent_result.get("routed_model")
+            if _routed is None:
+                try:
+                    import json as _json
+                    with open("/tmp/hermes-routed-model.json") as _f:
+                        _routed = _json.load(_f).get("routed_model")
+                except Exception:
+                    _routed = None
             return _bfl(
                 user_config=_load_gateway_config(),
                 platform_key=_platform_config_key(source.platform), model=agent_result.get("model"),
+                routed_model=_routed,
+                effort_override=_effort_override,
                 context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                 context_length=agent_result.get("context_length") or None,
-                cwd=_terminal_scope_cwd(""), turn_seconds=_turn_seconds,
+                cwd=_footer_cwd or _terminal_scope_cwd(""), turn_seconds=_turn_seconds,
             )
         except Exception as _footer_err:
             logger.debug("runtime_footer build failed: %s", _footer_err)
