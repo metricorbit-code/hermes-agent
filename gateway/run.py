@@ -4107,6 +4107,31 @@ class GatewayRunner(
         Platform.FEISHU, Platform.WECOM, Platform.WECOM_CALLBACK, Platform.WEIXIN, Platform.BLUEBUBBLES, Platform.QQBOT, Platform.LOCAL,
     })
 
+    def _channel_cwd_from_history(self, context) -> str:
+        """Durable per-channel working dir: the most recent non-empty sessions.cwd recorded for this
+        session_key or chat_id. The in-memory terminal registry resets on gateway restart, and a fresh
+        session row starts with cwd=NULL — the channel's dir lives in the session HISTORY."""
+        db = getattr(self, "_session_db", None)
+        if db is None:
+            return ""
+        try:
+            # _session_db is an AsyncSessionDB (async door); unwrap to the sync SessionDB for a
+            # direct read — calling db._read_one directly returns an un-awaited coroutine.
+            sync_db = getattr(db, "_db", db)
+            for param in (context.session_key, str(getattr(context.source, "chat_id", "") or "")):
+                if not param:
+                    continue
+                row = sync_db._read_one(
+                    "SELECT cwd FROM sessions "
+                    "WHERE (session_key = ? OR chat_id = ?) AND cwd IS NOT NULL AND cwd <> '' "
+                    "ORDER BY started_at DESC LIMIT 1",
+                    (param, param))
+                if row and row[0]:
+                    return str(row[0])
+        except Exception as _hist_err:
+            logger.debug("channel cwd history lookup failed for %s: %s", context.session_key, _hist_err)
+        return ""
+
     def _set_session_env(self, context: SessionContext) -> list:
         """Set session context variables (contextvars, not os.environ, so concurrent messages can't
         overwrite each other). Returns reset tokens for ``_clear_session_env`` in a ``finally``."""
@@ -4115,6 +4140,23 @@ class GatewayRunner(
         # True keeps CLI/unknown paths working; stateless adapters (api_server) declare False.
         _adapter = (getattr(self, "adapters", None) or {}).get(context.source.platform)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
+        # Per-session working dir: channels are started with their own working dirs (one repo per
+        # Discord channel). The global TERMINAL_CWD is process-wide and a boot-time snapshot — using
+        # it for every session made every channel show (and cd into) the same dir. Resolution order:
+        # the terminal tool's per-session cwd record (updated by every cd in that session), then the
+        # session row's recorded cwd, then None = inherit the global (unchanged behavior).
+        _session_cwd = None
+        try:
+            from tools.terminal_tool import get_session_cwd, register_task_env_overrides
+            _session_cwd = get_session_cwd(context.session_key)
+            if not _session_cwd:
+                _session_cwd = self._channel_cwd_from_history(context)
+            if _session_cwd:
+                # Seed the terminal/file-tool registry so terminal, execute_code, and file ops
+                # all start in the session's dir instead of the process-global cwd.
+                register_task_env_overrides(context.session_key, {"cwd": _session_cwd})
+        except Exception as _cwd_err:
+            logger.debug("per-session cwd resolution failed for %s: %s", context.session_key, _cwd_err)
         return set_session_vars(
             platform=context.source.platform.value,
             chat_id=context.source.chat_id,
@@ -4128,6 +4170,7 @@ class GatewayRunner(
             session_key=context.session_key,
             message_id=str(context.source.message_id) if context.source.message_id else "",
             profile=getattr(context.source, "profile", "") or "",
+            cwd=_session_cwd or "",
             async_delivery=_async_delivery,
             cron_session="")
 

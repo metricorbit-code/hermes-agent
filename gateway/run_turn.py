@@ -102,7 +102,15 @@ class GatewayTurnMixin:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
             model = runtime_model
 
-        cfg = getattr(self, "config", None)  # getattr: bare object.__new__ test runners
+        # channel_overrides must be read from FRESH config: self.config is a boot-time snapshot and a
+        # channel override added later (e.g. via `hermes config set` mid-session) would never apply
+        # until a gateway restart — the turn kept silently routing to the global default.
+        try:
+            from gateway.run import load_gateway_config_for_runner
+            cfg = load_gateway_config_for_runner()
+        except Exception:
+            cfg = getattr(self, "config", None)  # fail-open to the boot snapshot
+        cfg = cfg or getattr(self, "config", None)
         if cfg and source is not None:
             ch = _get_channel_override(
                 cfg, source.platform, str(source.chat_id) if source.chat_id else "",
@@ -1475,6 +1483,38 @@ class GatewayTurnMixin:
         from gateway.run import _load_gateway_config, _platform_config_key, _terminal_scope_cwd
         try:
             from gateway.runtime_footer import build_footer_line as _bfl
+            # cwd: the SESSION's own working dir, not the global one. Channels are
+            # started with per-session working dirs (the owner keeps one repo per
+            # Discord channel); the global TERMINAL_CWD env is a boot-time snapshot
+            # shared by every session and is only the fallback. Ground truth is the
+            # terminal tool's per-session record (updated after every cd / override);
+            # fall back to the session row's recorded cwd, then the global env.
+            _footer_cwd = None
+            try:
+                from tools.terminal_tool import get_session_cwd
+                _footer_cwd = get_session_cwd(self._session_key_for_source(source))
+                if not _footer_cwd and self._session_db is not None:
+                    # Fresh session rows start cwd=NULL (registry resets on restart); the channel's
+                    # dir lives in session history — read the latest non-empty row for this channel.
+                    # Unwrap the AsyncSessionDB async door to the sync SessionDB (a bare _read_one
+                    # call on the door returns an un-awaited coroutine).
+                    _sync_db = getattr(self._session_db, "_db", self._session_db)
+                    _key = self._session_key_for_source(source)
+                    _chat = str(getattr(source, "chat_id", "") or "")
+                    for _param in (_key, _chat):
+                        if not _param:
+                            continue
+                        _row = _sync_db._read_one(
+                            "SELECT cwd FROM sessions "
+                            "WHERE (session_key = ? OR chat_id = ?) AND cwd IS NOT NULL AND cwd <> '' "
+                            "ORDER BY started_at DESC LIMIT 1", (_param, _param))
+                        if _row and _row[0]:
+                            _footer_cwd = str(_row[0])
+                            break
+            except Exception as _cwd_err:
+                logger.debug("footer session-cwd resolution failed: %s", _cwd_err)
+            if not _footer_cwd:
+                _footer_cwd = _terminal_scope_cwd("")
             # Session-aware effort: /reasoning --session overrides live in gateway memory
             # (not config.yaml), so the footer must resolve through the gateway's own resolver.
             try:
@@ -1508,7 +1548,7 @@ class GatewayTurnMixin:
                 effort_override=_effort_override,
                 context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                 context_length=agent_result.get("context_length") or None,
-                cwd=_terminal_scope_cwd(""), turn_seconds=_turn_seconds,
+                cwd=_footer_cwd or _terminal_scope_cwd(""), turn_seconds=_turn_seconds,
             )
         except Exception as _footer_err:
             logger.debug("runtime_footer build failed: %s", _footer_err)
