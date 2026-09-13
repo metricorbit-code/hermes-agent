@@ -3974,7 +3974,30 @@ Write only the summary body. Do not include any preamble or prefix."""
                     "pair_end %d so the completed pair is summarised together (#22523)", last_user_idx, pair_end,
                 )
             return max(pair_end, head_end + 1)
+        if self._anchor_span_tokens(messages, last_user_idx, cut_idx) > self.tail_token_budget:
+            # Bounded pullback: a user turn thousands of messages (and several tail budgets)
+            # above the walk's cut is historical for tail purposes — walking the cut back to it
+            # balloons the protected tail over the whole transcript, the compressible window
+            # collapses to nothing, and every auto-compression attempt no-ops with failure_class
+            # "no_progress" until a fresh human message re-anchors the tail. Keep the walk's cut
+            # instead: the turn is summarised as completed with its region, and an ask still owed
+            # an answer is restored by _reappend_inflight_user_task (#100818) — nothing is orphaned.
+            if not self.quiet_mode:
+                logger.debug(
+                    "Skipping last-user tail anchor: span from user %d to cut %d exceeds one tail budget; "
+                    "keeping the walk's cut so the compression window survives", last_user_idx, cut_idx,
+                )
+            return cut_idx
         return adjusted
+
+    def _anchor_span_tokens(self, messages: List[Dict[str, Any]], start: int, end: int) -> int:
+        """Token span a last-user tail anchor would add, charged with the walk's own accounting (#84371)."""
+        newest_asst_idx = _last_assistant_index(messages)
+        charge_all = self._stale_thinking_on_wire()
+        total = 0
+        for i in range(max(0, start), min(end, len(messages))):
+            total += _estimate_msg_budget_tokens(messages[i], charge_all or i == newest_asst_idx)
+        return total
 
     @classmethod
     def _find_inflight_user_task(

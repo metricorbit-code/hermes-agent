@@ -2499,6 +2499,31 @@ class TestTurnPairPreservation:
         result = compressor._ensure_last_user_message_in_tail(msgs, cut_idx=3, head_end=0)
         assert result <= 2
 
+    def test_distant_user_turn_keeps_the_walk_cut(self, compressor):
+        """A stale user turn far above the walk cut must not collapse the window.
+
+        Long autonomous stretches (goal loops, watcher notifications) leave the
+        newest actionable user row hundreds of messages above the walk's cut.
+        The unbounded pullback dragged the whole transcript into the protected
+        tail, so every compression attempt no-op'd (failure_class "no_progress")
+        and re-armed the structural backoff until a fresh human message landed.
+        Beyond one tail budget the user turn is historical: the walk's cut must
+        survive so the compression window stays alive.
+        """
+        msgs = [
+            {"role": "assistant", "content": "pre-handoff residue"},
+            {"role": "assistant", "content": "pre-handoff residue 2"},
+            {"role": "user", "content": "stale standing-goal nudge"},  # 2 <- newest actionable user
+        ]
+        filler = "x" * 400
+        for i in range(600):
+            msgs.append({"role": "assistant", "content": f"work {i} {filler}"})
+        cut = len(msgs) - 40
+        # The span the anchor would add exceeds one tail budget -> pullback skipped.
+        assert compressor._anchor_span_tokens(msgs, 2, cut) > compressor.tail_token_budget
+        result = compressor._ensure_last_user_message_in_tail(msgs, cut_idx=cut, head_end=0)
+        assert result == cut
+
     def test_orphan_prevented_user_at_head_end(self, compressor):
         """Causal Coupling: user at head_end pushes the WHOLE pair into the summary.
 
