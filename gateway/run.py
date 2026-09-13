@@ -2820,10 +2820,18 @@ def _resolve_gateway_model(config: dict | None = None) -> str:
     cfg = config if config is not None else _load_gateway_config()
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, str):
-        return model_cfg
+        resolved = model_cfg
     elif isinstance(model_cfg, dict):
-        return model_cfg.get("default") or model_cfg.get("model") or ""
-    return ""
+        resolved = model_cfg.get("default") or model_cfg.get("model") or ""
+    else:
+        resolved = ""
+    from hermes_cli.model_guard import SAFE_FALLBACK_MODEL, is_forbidden_model
+    if is_forbidden_model(resolved):
+        logger.warning(
+            "Blocked Claude-family gateway model %r (owner policy: desktop-app-only) → %s",
+            resolved, SAFE_FALLBACK_MODEL)
+        return SAFE_FALLBACK_MODEL
+    return resolved
 
 
 def _channel_override_lookup_keys(

@@ -130,6 +130,16 @@ class GatewayTurnMixin:
         if override and skey:
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
 
+        # Owner policy (2026-09-12): Claude-family models never run via API providers. Final gate
+        # on the fully-resolved model (session/channel/global tiers); the config guard reverts
+        # offending sources, this keeps stale in-memory state from billing.
+        from hermes_cli.model_guard import SAFE_FALLBACK_MODEL, is_forbidden_model
+        if is_forbidden_model(model):
+            logger.warning(
+                "Blocked Claude-family resolved model %r (desktop-app-only policy) → %s",
+                model, SAFE_FALLBACK_MODEL)
+            model = SAFE_FALLBACK_MODEL
+
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
         # provider's first catalog model.
         if not model and runtime_kwargs.get("provider"):

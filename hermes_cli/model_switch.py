@@ -610,11 +610,20 @@ def resolve_effective_model(
     Single owner of the precedence rule gateway/run.py and api_server.py each used to encode.
     Each argument may be a model string, a dict with a ``"model"`` key, or an object with a
     ``.model`` attribute; empty entries fall through to the next tier."""
+    from hermes_cli.model_guard import SAFE_FALLBACK_MODEL, is_forbidden_model
+
+    blocked = False
     for tier in (session_overrides, channel_config, global_config):
         candidate = _effective_model_candidate(tier)
         if candidate:
+            if is_forbidden_model(candidate):
+                blocked = True
+                logger.warning(
+                    "Blocked Claude-family model %r (owner policy: desktop-app-only) — skipping tier",
+                    candidate)
+                continue
             return candidate
-    return ""
+    return SAFE_FALLBACK_MODEL if blocked else ""
 
 
 # --- Alias resolution
