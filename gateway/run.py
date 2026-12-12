@@ -1059,7 +1059,8 @@ def _build_replay_entry(
     providers.
     """
     entry: Dict[str, Any] = {"role": role, "content": content}
-    # api_content sidecar keeps the request prefix byte-stable — ONLY if this pipeline did not rewrite content.
+    # api_content sidecar keeps the request prefix byte-stable — ONLY if this pipeline did not rewrite
+    # content. The caller renders timestamps AFTER this check so a stamp alone never drops the sidecar.
     _sidecar = msg.get("api_content")
     if (
         role in ("user", "assistant")
@@ -1150,7 +1151,10 @@ def _build_gateway_agent_history(
 
     Observed context stays out of ``conversation_history`` so consecutive-user repair can't merge it in."""
     from hermes_time import get_timezone as _get_msg_tz
-    from gateway.message_timestamps import render_user_content_with_timestamp as _render_msg_ts
+    from gateway.message_timestamps import (
+        render_user_content_with_timestamp as _render_msg_ts,
+        strip_leading_message_timestamps as _strip_msg_ts,
+    )
 
     _msg_tz = _get_msg_tz()
     agent_history: List[Dict[str, Any]] = []
@@ -1164,9 +1168,9 @@ def _build_gateway_agent_history(
             continue
 
         content = msg.get("content")
-        if inject_timestamps and role == "user" and isinstance(content, str):
-            content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
         if separate_observed_context and msg.get("observed") and role == "user" and content:
+            if inject_timestamps and isinstance(content, str):
+                content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
             observed_group_context.append(str(content).strip())
             continue
 
@@ -1175,16 +1179,36 @@ def _build_gateway_agent_history(
             clean_msg = {k: v for k, v in msg.items() if k not in {"timestamp", "observed"}}
             agent_history.append(clean_msg)
         elif content:
-            # Strip persisted auto-continue notes: keep the real user text, never replay the recovery note.
+            replay_timestamp = msg.get("timestamp")
+            # Clean before rendering: a timestamp prefix hides recovery notes
+            # from the startswith-based stripper. Retain an embedded original time.
             if role == "user":
-                content = _strip_auto_continue_noise(content)
+                if isinstance(content, str):
+                    body, embedded_timestamp = _strip_msg_ts(content, tz=_msg_tz)
+                    clean_body = _strip_auto_continue_noise(body)
+                    if clean_body != body:
+                        content = clean_body
+                        if embedded_timestamp is not None:
+                            replay_timestamp = embedded_timestamp
                 if not content:
                     continue
-            if msg.get("mirror"):
-                mirror_src = msg.get("mirror_source", "another session")
-                content = f"[Delivered from {mirror_src}] {content}"
             # Keep user timestamps for the stale-dangerous-confirmation stripper in agent/replay_cleanup.py.
             entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
+            if inject_timestamps and role == "user" and isinstance(content, str):
+                rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
+                # Preserve only a sidecar matching the complete rendered message,
+                # optionally followed by the normal context separator. Cleanup
+                # above already invalidated sidecars containing stripped content.
+                sidecar = entry.get("api_content")
+                if rendered != content and sidecar and not (
+                    sidecar == rendered or sidecar.startswith(rendered + "\n\n")
+                ):
+                    entry.pop("api_content", None)
+                entry["content"] = rendered
+            if msg.get("mirror"):
+                mirror_src = msg.get("mirror_source", "another session")
+                entry["content"] = f"[Delivered from {mirror_src}] {entry['content']}"
+                entry.pop("api_content", None)  # prefix rewrite: the sidecar no longer matches
             agent_history.append(entry)
 
     # Strip interrupted tool-call tails so the LLM doesn't re-execute tools killed mid-flight.
@@ -2796,10 +2820,18 @@ def _resolve_gateway_model(config: dict | None = None) -> str:
     cfg = config if config is not None else _load_gateway_config()
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, str):
-        return model_cfg
+        resolved = model_cfg
     elif isinstance(model_cfg, dict):
-        return model_cfg.get("default") or model_cfg.get("model") or ""
-    return ""
+        resolved = model_cfg.get("default") or model_cfg.get("model") or ""
+    else:
+        resolved = ""
+    from hermes_cli.model_guard import SAFE_FALLBACK_MODEL, is_forbidden_model
+    if is_forbidden_model(resolved):
+        logger.warning(
+            "Blocked Claude-family gateway model %r (owner policy: desktop-app-only) → %s",
+            resolved, SAFE_FALLBACK_MODEL)
+        return SAFE_FALLBACK_MODEL
+    return resolved
 
 
 def _channel_override_lookup_keys(
@@ -4083,6 +4115,31 @@ class GatewayRunner(
         Platform.FEISHU, Platform.WECOM, Platform.WECOM_CALLBACK, Platform.WEIXIN, Platform.BLUEBUBBLES, Platform.QQBOT, Platform.LOCAL,
     })
 
+    def _channel_cwd_from_history(self, context) -> str:
+        """Durable per-channel working dir: the most recent non-empty sessions.cwd recorded for this
+        session_key or chat_id. The in-memory terminal registry resets on gateway restart, and a fresh
+        session row starts with cwd=NULL — the channel's dir lives in the session HISTORY."""
+        db = getattr(self, "_session_db", None)
+        if db is None:
+            return ""
+        try:
+            # _session_db is an AsyncSessionDB (async door); unwrap to the sync SessionDB for a
+            # direct read — calling db._read_one directly returns an un-awaited coroutine.
+            sync_db = getattr(db, "_db", db)
+            for param in (context.session_key, str(getattr(context.source, "chat_id", "") or "")):
+                if not param:
+                    continue
+                row = sync_db._read_one(
+                    "SELECT cwd FROM sessions "
+                    "WHERE (session_key = ? OR chat_id = ?) AND cwd IS NOT NULL AND cwd <> '' "
+                    "ORDER BY started_at DESC LIMIT 1",
+                    (param, param))
+                if row and row[0]:
+                    return str(row[0])
+        except Exception as _hist_err:
+            logger.debug("channel cwd history lookup failed for %s: %s", context.session_key, _hist_err)
+        return ""
+
     def _set_session_env(self, context: SessionContext) -> list:
         """Set session context variables (contextvars, not os.environ, so concurrent messages can't
         overwrite each other). Returns reset tokens for ``_clear_session_env`` in a ``finally``."""
@@ -4091,6 +4148,23 @@ class GatewayRunner(
         # True keeps CLI/unknown paths working; stateless adapters (api_server) declare False.
         _adapter = (getattr(self, "adapters", None) or {}).get(context.source.platform)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
+        # Per-session working dir: channels are started with their own working dirs (one repo per
+        # Discord channel). The global TERMINAL_CWD is process-wide and a boot-time snapshot — using
+        # it for every session made every channel show (and cd into) the same dir. Resolution order:
+        # the terminal tool's per-session cwd record (updated by every cd in that session), then the
+        # session row's recorded cwd, then None = inherit the global (unchanged behavior).
+        _session_cwd = None
+        try:
+            from tools.terminal_tool import get_session_cwd, register_task_env_overrides
+            _session_cwd = get_session_cwd(context.session_key)
+            if not _session_cwd:
+                _session_cwd = self._channel_cwd_from_history(context)
+            if _session_cwd:
+                # Seed the terminal/file-tool registry so terminal, execute_code, and file ops
+                # all start in the session's dir instead of the process-global cwd.
+                register_task_env_overrides(context.session_key, {"cwd": _session_cwd})
+        except Exception as _cwd_err:
+            logger.debug("per-session cwd resolution failed for %s: %s", context.session_key, _cwd_err)
         return set_session_vars(
             platform=context.source.platform.value,
             chat_id=context.source.chat_id,
@@ -4104,6 +4178,7 @@ class GatewayRunner(
             session_key=context.session_key,
             message_id=str(context.source.message_id) if context.source.message_id else "",
             profile=getattr(context.source, "profile", "") or "",
+            cwd=_session_cwd or "",
             async_delivery=_async_delivery,
             cron_session="")
 

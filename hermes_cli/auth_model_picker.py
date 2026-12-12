@@ -167,6 +167,10 @@ def _prompt_model_selection(
     def _confirmed_selection(mid: str) -> Optional[str]:
         if not mid:
             return None
+        from hermes_cli.model_guard import is_forbidden_model, refusal_text
+        if is_forbidden_model(mid):
+            print(refusal_text(mid))
+            return None
         # Cost guard needs a known provider; id-keyed guards (data policy) always run.
         ok = _confirm_selection_guards(
             mid, provider=confirm_provider, base_url=confirm_base_url, api_key=confirm_api_key,
@@ -185,6 +189,11 @@ def _prompt_model_selection(
     ordered = list(dict.fromkeys(
         ([current_model] if current_model and current_model in model_ids else []) + list(model_ids)
     ))
+    # Owner policy (2026-09-12): Claude-family models are excluded from pickers entirely —
+    # an Enter on the highlighted row must never be able to select one (fable-5.1 incident).
+    from hermes_cli.model_guard import is_forbidden_model
+    blocked_models = [mid for mid in ordered if is_forbidden_model(mid)]
+    ordered = [mid for mid in ordered if not is_forbidden_model(mid)]
 
     # All models for column-width computation (selectable + unavailable)
     rows = _ModelPickerRows(ordered + list(_unavailable), pricing, current_model=current_model, sale_chrome=sale_chrome)
@@ -206,6 +215,8 @@ def _prompt_model_selection(
 
         # Header/legend + unavailable block go in the description so they survive the curses clear.
         desc_lines: list[str] = menu_title.split("\n", 1)[1].splitlines() if rows.has_pricing else []
+        if blocked_models:
+            desc_lines.append(f"  {len(blocked_models)} Claude-family model(s) hidden — desktop-app-only policy")
         if _unavailable:
             desc_lines.extend(f"   {rows.label(mid)}" for mid in _unavailable)
             desc_lines.append(f"  ── {unavailable_footer} ──")
@@ -249,6 +260,8 @@ def _prompt_model_selection(
         print(f"  {i:>{num_width}}. {format_radio_item_ansi(rows.segments(mid))}")
     print(f"  {n + 1:>{num_width}}. {_CUSTOM_LABEL}")
     print(f"  {n + 2:>{num_width}}. {_SKIP_LABEL}")
+    if blocked_models:
+        print(f"  {_DIM}  {len(blocked_models)} Claude-family model(s) hidden — desktop-app-only policy{_RESET}")
 
     if _unavailable:
         unavailable_footer = unavailable_message.strip() or (
@@ -281,6 +294,10 @@ def _prompt_model_selection(
 
 def _save_model_choice(model_id: str) -> None:
     """Save the selected model to config.yaml only — NOT .env, which would stomp in multi-agent setups."""
+    from hermes_cli.model_guard import is_forbidden_model, refusal_text
+    if is_forbidden_model(model_id):
+        print(refusal_text(model_id))
+        return
     from hermes_cli.config import save_config, load_config
     config = load_config()
     # Always use dict format so provider/base_url can be stored alongside

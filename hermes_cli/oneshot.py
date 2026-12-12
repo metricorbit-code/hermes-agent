@@ -299,13 +299,20 @@ def _resolve_model_and_provider(cfg: dict, model: Optional[str], provider: Optio
     Config-sourced models are the "use my defaults" path and keep the configured provider.
     """
     from hermes_cli.models import detect_provider_for_model
+    from hermes_cli.model_guard import is_forbidden_model, refusal_text
+
+    def _guard(choice: "_ModelChoice") -> "_ModelChoice":
+        """Owner policy: Claude-family models never run via API (desktop-app-only)."""
+        if is_forbidden_model(getattr(choice, "model", "")):
+            raise RuntimeError(refusal_text(choice.model).strip())
+        return choice
 
     model_cfg = cfg.get("model") or {}
     env_model = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
     explicit_model = (model or "").strip() or env_model
     choice = _ModelChoice(explicit_model or _configured_model(model_cfg), (provider or "").strip() or None)
     if choice.provider is not None or not explicit_model:
-        return choice
+        return _guard(choice)
 
     # DIRECT_ALIASES (config.yaml ``model_aliases:``) map a user alias to (model, provider,
     # base_url) for endpoints outside any catalog (local servers, custom proxies, ...).
@@ -323,7 +330,7 @@ def _resolve_model_and_provider(cfg: dict, model: Optional[str], provider: Optio
         detected = detect_provider_for_model(explicit_model, current_provider)
         if detected:
             choice.provider, choice.model = detected
-        return choice
+        return _guard(choice)
 
     choice.model = direct.model
     choice.provider = direct.provider
@@ -337,7 +344,7 @@ def _resolve_model_and_provider(cfg: dict, model: Optional[str], provider: Optio
         choice.api_key = None
     if direct.base_url:
         choice.base_url = direct.base_url.rstrip("/")
-    return choice
+    return _guard(choice)
 
 
 def _run_agent(

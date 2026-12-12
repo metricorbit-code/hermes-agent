@@ -70,9 +70,27 @@ def is_autonomous_silence_response(response: Any) -> bool:
         return False
     lines = [ln for ln in stripped.splitlines() if ln.strip()]
     # Bracketed form only for the prefix rule, so a bare "Silent retry succeeded" is NOT swallowed.
-    return stripped.upper().startswith("[SILENT]") or any(
+    matched = stripped.upper().startswith("[SILENT]") or any(
         _canonical_silence_candidate(c) in LIVE_GATEWAY_SILENT_MARKERS for c in (stripped, lines[0], lines[-1])
     )
+    if matched:
+        return True
+    # A bracketed ``[SILENT]`` sentinel as the FINAL token of the response (prose may
+    # precede it on the same trailing line, e.g. ``All 5 checks green. [SILENT]``) means
+    # the run chose silence — suppress the WHOLE delivery so the prose does not leak to
+    # chat alongside the marker. Only the bracketed form is a reliable intent signal here:
+    # a bare trailing word ("The loop remained silent.") can be legitimate prose and must
+    # keep delivering.
+    last_line = lines[-1]
+    final_tokens = last_line.split()
+    if final_tokens:
+        final_token = _strip_edge_silence_punctuation(final_tokens[-1])
+        # Only the BRACKETED sentinel is a reliable trailing-intent signal. A bare trailing
+        # word ("The loop remained silent.") canonicalizes to ``SILENT`` — a live marker — and
+        # must NOT swallow legitimate prose, so check the bracketed form explicitly.
+        if _canonical_silence_candidate(final_token) == "[SILENT]":
+            return True
+    return False
 
 
 def is_intentional_silence_agent_result(agent_result: dict | None, response: Any) -> bool:

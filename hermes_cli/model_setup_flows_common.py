@@ -91,11 +91,15 @@ def _commit_model_config(cfg: dict) -> None:
 
 def _persist_model(selected: str, provider: str, *, base_url: str | None = None, api_mode: str | None = None,
                    drop_base_url: bool = False, drop_api_mode: bool = False, clear_creds: bool = True,
-                   finish=None) -> dict:
+                   finish=None) -> dict | None:
     """The standard persist step: ``_save_model_choice`` → model section with ``provider``,
     ``base_url`` then ``api_mode`` (that order is the config.yaml key order) → scrub inline
     endpoint credentials (``clear_creds``; ``drop_api_mode`` also pops ``api_mode``) →
     *finish(cfg, model)* for extra sections → save + deactivate OAuth provider."""
+    from hermes_cli.model_guard import is_forbidden_model, refusal_text
+    if is_forbidden_model(selected):
+        print(refusal_text(selected))
+        return None
     cfg, model = _begin_model_config(selected, provider)
     if base_url is not None:
         model["base_url"] = base_url
@@ -120,6 +124,8 @@ def _finish_model(selected, provider: str, done: str, *, no_change: str = "No ch
         print(no_change)
         return None
     model = _persist_model(selected, provider, **persist_kw)
+    if model is None:  # blocked by owner policy (refusal already printed)
+        return None
     print(done)
     return model
 
@@ -129,9 +135,13 @@ def _activate_provider_model(selected, provider_id: str, base_url: str, done: st
     """OAuth-provider persist: model choice + ``_update_config_for_provider`` (which owns
     the auth-state bookkeeping), then *done*; *no_change* (``None`` = silent) otherwise."""
     from hermes_cli.auth import _save_model_choice, _update_config_for_provider
+    from hermes_cli.model_guard import is_forbidden_model, refusal_text
     if not selected:
         if no_change is not None:
             print(no_change)
+        return
+    if is_forbidden_model(selected):
+        print(refusal_text(selected))
         return
     _save_model_choice(selected)
     _update_config_for_provider(provider_id, base_url)
